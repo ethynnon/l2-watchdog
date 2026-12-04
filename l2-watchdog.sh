@@ -7,27 +7,26 @@ set -u
 export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=en_US.UTF-8 2>/dev/null || true
 shopt -s extglob
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 DURATION="${DURATION:-30}"
 IFACE=""
 
-# 256-color / ANSI palette (broadly compatible across Termius, iTerm2, WT, tmux)
+# Soft, presentation-grade 256-color palette (easy on the eyes, broadly compatible)
 if [[ -t 1 ]]; then
   C_RESET=$'\033[0m'
   C_BOLD=$'\033[1m'
-  C_DIM=$'\033[38;5;244m'
-  C_BORDER=$'\033[38;5;39m'
-  C_CYAN=$'\033[38;5;45m'
-  C_GREEN=$'\033[38;5;48m'
-  C_YELLOW=$'\033[38;5;220m'
-  C_ORANGE=$'\033[38;5;208m'
-  C_RED=$'\033[38;5;196m'
-  C_BLUE=$'\033[38;5;75m'
-  C_PURPLE=$'\033[38;5;141m'
+  C_DIM=$'\033[38;5;245m'
+  C_BAR_IDLE=$'\033[38;5;238m'
+  C_BORDER=$'\033[38;5;74m'
+  C_CYAN=$'\033[38;5;117m'
+  C_GREEN=$'\033[38;5;78m'
+  C_YELLOW=$'\033[38;5;215m'
+  C_RED=$'\033[38;5;203m'
+  C_TEXT=$'\033[38;5;252m'
   C_WHITE=$'\033[97m'
 else
-  C_RESET="" C_BOLD="" C_DIM="" C_BORDER="" C_CYAN="" C_GREEN=""
-  C_YELLOW="" C_ORANGE="" C_RED="" C_BLUE="" C_PURPLE="" C_WHITE=""
+  C_RESET="" C_BOLD="" C_DIM="" C_BAR_IDLE="" C_BORDER=""
+  C_CYAN="" C_GREEN="" C_YELLOW="" C_RED="" C_TEXT="" C_WHITE=""
 fi
 
 usage() {
@@ -125,9 +124,9 @@ for ((i=1; i<${#ALL_HOSTS[@]}; i++)); do
 done
 BPF_FILTER="not (${BPF_EXPR})"
 
-# Box drawing helpers (fixed 70 chars outer width: 66 inner chars)
-BOX_INNER=66
-H_LINE="────────────────────────────────────────────────────────────────────"
+# Box drawing helpers (fixed 74 chars outer width: 70 inner chars)
+BOX_INNER=70
+H_LINE="────────────────────────────────────────────────────────────────────────"
 
 box_top() {
   printf "\033[2K${C_BORDER}╭%s╮${C_RESET}\n" "$H_LINE"
@@ -145,6 +144,10 @@ box_row() {
   local raw="$1"
   local plain="${raw//$'\033'\[+([0-9;])m/}"
   local len="${#plain}"
+  if (( len > BOX_INNER )); then
+    raw="${plain:0:$BOX_INNER}"
+    len=$BOX_INNER
+  fi
   local pad_len=$((BOX_INNER - len))
   local pad=""
   if (( pad_len > 0 )); then
@@ -194,15 +197,62 @@ format_bytes() {
 make_bar() {
   local pct="$1"
   local width="$2"
-  awk -v p="$pct" -v w="$width" 'BEGIN {
+  local fill_col="$3"
+  local filled
+  filled=$(awk -v p="$pct" -v w="$width" 'BEGIN {
     if (p < 0) p = 0;
     if (p > 100) p = 100;
-    filled = int((p * w) / 100 + 0.5);
-    s = "";
-    for (i = 0; i < filled; i++) s = s "█";
-    for (i = filled; i < w; i++) s = s "░";
-    printf "%s", s;
-  }'
+    printf "%d", int((p * w) / 100 + 0.5);
+  }')
+  local empty=$((width - filled))
+  local f_str="" e_str=""
+  for ((i=0; i<filled; i++)); do f_str+="█"; done
+  for ((i=0; i<empty; i++)); do e_str+="░"; done
+  printf "%s%s%s%s%s%s" "$fill_col" "$f_str" "$C_RESET" "$C_BAR_IDLE" "$e_str" "$C_RESET"
+}
+
+metric_color() {
+  local kind="$1"
+  local pps_int="$2"
+  local pkts="$3"
+  case "$kind" in
+    unicast)
+      if (( pps_int >= 20 )); then printf "%s" "$C_RED"
+      elif (( pps_int >= 3 )); then printf "%s" "$C_YELLOW"
+      elif (( pkts > 0 )); then printf "%s" "$C_GREEN"
+      else printf "%s" "$C_DIM"
+      fi
+      ;;
+    arp)
+      if (( pps_int >= 300 )); then printf "%s" "$C_RED"
+      elif (( pps_int >= 50 )); then printf "%s" "$C_YELLOW"
+      elif (( pkts > 0 )); then printf "%s" "$C_GREEN"
+      else printf "%s" "$C_DIM"
+      fi
+      ;;
+    *)
+      if (( pps_int >= 100 )); then printf "%s" "$C_RED"
+      elif (( pps_int >= 20 )); then printf "%s" "$C_YELLOW"
+      elif (( pkts > 0 )); then printf "%s" "$C_CYAN"
+      else printf "%s" "$C_DIM"
+      fi
+      ;;
+  esac
+}
+
+overall_status_color() {
+  local u_pps="$1"
+  local a_pps="$2"
+  local tot_pps="$3"
+  if (( u_pps >= 20 || a_pps >= 1500 )); then
+    printf "%s" "$C_RED"
+  elif (( a_pps >= 300 || u_pps >= 3 )); then
+    printf "%s" "$C_YELLOW"
+  elif (( a_pps >= 50 || tot_pps >= 50 )); then
+    printf "%s" "$C_YELLOW"
+  else
+    printf "%s" "$C_GREEN"
+  fi
 }
 
 # Sparkline buffer (36 points)
@@ -291,8 +341,8 @@ echo ""
 box_top
 box_row "${C_WHITE}${C_BOLD}L2-WATCHDOG${C_RESET} ${C_CYAN}v${VERSION}${C_RESET}  ${C_DIM}// Foreign L2 Leakage & ARP Storm Telemetry${C_RESET}"
 box_sep
-box_row "${C_DIM}Interface :${C_RESET} ${C_WHITE}${C_BOLD}${IFACE}${C_RESET} ${C_DIM}(${DRIVER})${C_RESET}   ${C_DIM}MAC:${C_RESET} ${OUR_MAC}"
-box_row "${C_DIM}Host IP   :${C_RESET} ${C_WHITE}${C_BOLD}${PRIMARY_IP}${C_RESET}   ${C_DIM}GW:${C_RESET} ${GATEWAY}   ${C_DIM}Mode:${C_RESET} ${C_GREEN}-p (no-promisc)${C_RESET}"
+box_row "${C_DIM}Interface :${C_RESET} ${C_WHITE}${C_BOLD}${IFACE}${C_RESET} ${C_DIM}(${DRIVER})${C_RESET}   ${C_DIM}MAC:${C_RESET} ${C_TEXT}${OUR_MAC}${C_RESET}"
+box_row "${C_DIM}Host IP   :${C_RESET} ${C_WHITE}${C_BOLD}${PRIMARY_IP}${C_RESET}   ${C_DIM}GW:${C_RESET} ${C_TEXT}${GATEWAY}${C_RESET}   ${C_DIM}Mode:${C_RESET} ${C_GREEN}no-promisc${C_RESET}"
 box_sep
 
 # Start tcpdump -> POSIX/mawk parser pipeline in background (zero child processes per frame)
@@ -386,7 +436,7 @@ draw_tui() {
   local spark="${10}"
 
   local bar
-  bar=$(make_bar "$pct" 34)
+  bar=$(make_bar "$pct" 36 "$C_GREEN")
 
   local u_pct=0 a_pct=0 m_pct=0 i_pct=0 o_pct=0
   if (( TOT > 0 )); then
@@ -397,30 +447,42 @@ draw_tui() {
     o_pct=$((OTH * 100 / TOT))
   fi
 
-  local u_bar a_bar m_bar i_bar o_bar
-  u_bar=$(make_bar "$u_pct" 14)
-  a_bar=$(make_bar "$a_pct" 14)
-  m_bar=$(make_bar "$m_pct" 14)
-  i_bar=$(make_bar "$i_pct" 14)
-  o_bar=$(make_bar "$o_pct" 14)
+  local es_int="${elapsed_s%.*}"
+  (( es_int < 1 )) && es_int=1
+  local u_pps_i=$((UNI / es_int))
+  local a_pps_i=$((ARP / es_int))
+  local m_pps_i=$((MDNS / es_int))
+  local i_pps_i=$((IP6 / es_int))
+  local o_pps_i=$((OTH / es_int))
+  local avg_i="${avg_pps%.*}"
 
-  local rate_color="$C_GREEN"
-  local inst_int="${inst_pps%.*}"
-  (( inst_int >= 300 )) && rate_color="$C_YELLOW"
-  (( inst_int >= 1200 )) && rate_color="$C_RED"
+  local cu ca cm ci co c_rate
+  cu=$(metric_color "unicast" "$u_pps_i" "$UNI")
+  ca=$(metric_color "arp"     "$a_pps_i" "$ARP")
+  cm=$(metric_color "other"   "$m_pps_i" "$MDNS")
+  ci=$(metric_color "other"   "$i_pps_i" "$IP6")
+  co=$(metric_color "other"   "$o_pps_i" "$OTH")
+  c_rate=$(overall_status_color "$u_pps_i" "$a_pps_i" "$avg_i")
+
+  local u_bar a_bar m_bar i_bar o_bar
+  u_bar=$(make_bar "$u_pct" 14 "$cu")
+  a_bar=$(make_bar "$a_pct" 14 "$ca")
+  m_bar=$(make_bar "$m_pct" 14 "$cm")
+  i_bar=$(make_bar "$i_pct" 14 "$ci")
+  o_bar=$(make_bar "$o_pct" 14 "$co")
 
   local line_prog line_spark line_rate line_kern
-  printf -v line_prog  "${C_CYAN}%s${C_RESET} ${C_GREEN}%s${C_RESET} ${C_WHITE}${C_BOLD}%3d%%${C_RESET}  ${C_DIM}(%5.1fs / %ds)${C_RESET}" "$spin" "$bar" "$pct" "$elapsed_s" "$DURATION"
+  printf -v line_prog  "${C_CYAN}%s${C_RESET} %s ${C_WHITE}${C_BOLD}%3d%%${C_RESET}  ${C_DIM}(%5.1fs / %ds)${C_RESET}" "$spin" "$bar" "$pct" "$elapsed_s" "$DURATION"
   printf -v line_spark "${C_DIM}Wave:${C_RESET} ${C_CYAN}%s${C_RESET}   ${C_DIM}Peak:${C_RESET} ${C_WHITE}%5d pps${C_RESET}" "$spark" "$peak_pps"
-  printf -v line_rate  "${C_DIM}Rate:${C_RESET} ${rate_color}${C_BOLD}%7s pps${C_RESET}  ${C_DIM}Avg:${C_RESET} ${C_WHITE}%7s pps${C_RESET}  ${C_DIM}BW:${C_RESET} ${C_WHITE}%10s${C_RESET}" "$inst_pps" "$avg_pps" "$bw_str"
-  printf -v line_kern  "${C_DIM}Kern:${C_RESET} ${C_WHITE}%6s sirq/s${C_RESET}  ${C_DIM}Drops:${C_RESET} ${C_WHITE}+%-5d${C_RESET}  ${C_DIM}Pkts:${C_RESET} ${C_WHITE}%8d${C_RESET}" "$rx_sirq_s" "$drop_delta" "$TOT"
+  printf -v line_rate  "${c_rate}●${C_RESET} ${C_DIM}Rate:${C_RESET} ${C_WHITE}${C_BOLD}%7s pps${C_RESET}  ${C_DIM}Avg:${C_RESET} ${C_TEXT}%7s pps${C_RESET}  ${C_DIM}BW:${C_RESET} ${C_CYAN}%s${C_RESET}" "$inst_pps" "$avg_pps" "$bw_str"
+  printf -v line_kern  "  ${C_DIM}Kern:${C_RESET} ${C_TEXT}%6s sirq/s${C_RESET}  ${C_DIM}Drops:${C_RESET} ${C_TEXT}+%-5d${C_RESET}  ${C_DIM}Pkts:${C_RESET} ${C_TEXT}%8d${C_RESET}" "$rx_sirq_s" "$drop_delta" "$TOT"
 
   local r_u r_a r_m r_i r_o
-  printf -v r_u "${C_RED}●${C_RESET} Foreign Unicast (CAM Leak) : %8d  ${C_RED}%s${C_RESET} %3d%%" "$UNI" "$u_bar" "$u_pct"
-  printf -v r_a "${C_YELLOW}●${C_RESET} ARP Broadcast Storm        : %8d  ${C_YELLOW}%s${C_RESET} %3d%%" "$ARP" "$a_bar" "$a_pct"
-  printf -v r_m "${C_BLUE}●${C_RESET} mDNS Multicast (UDP 5353)  : %8d  ${C_BLUE}%s${C_RESET} %3d%%" "$MDNS" "$m_bar" "$m_pct"
-  printf -v r_i "${C_PURPLE}●${C_RESET} IPv6 / ICMPv6 Noise        : %8d  ${C_PURPLE}%s${C_RESET} %3d%%" "$IP6" "$i_bar" "$i_pct"
-  printf -v r_o "${C_DIM}●${C_RESET} Other L2 Noise             : %8d  ${C_DIM}%s${C_RESET} %3d%%" "$OTH" "$o_bar" "$o_pct"
+  printf -v r_u "${cu}●${C_RESET} ${C_TEXT}Foreign Unicast (CAM Leak)${C_RESET} : ${C_WHITE}%8d${C_RESET}  %s %3d%%" "$UNI" "$u_bar" "$u_pct"
+  printf -v r_a "${ca}●${C_RESET} ${C_TEXT}ARP Broadcast Storm${C_RESET}        : ${C_WHITE}%8d${C_RESET}  %s %3d%%" "$ARP" "$a_bar" "$a_pct"
+  printf -v r_m "${cm}●${C_RESET} ${C_TEXT}mDNS Multicast (UDP 5353)${C_RESET}  : ${C_WHITE}%8d${C_RESET}  %s %3d%%" "$MDNS" "$m_bar" "$m_pct"
+  printf -v r_i "${ci}●${C_RESET} ${C_TEXT}IPv6 / ICMPv6 Noise${C_RESET}        : ${C_WHITE}%8d${C_RESET}  %s %3d%%" "$IP6" "$i_bar" "$i_pct"
+  printf -v r_o "${co}●${C_RESET} ${C_TEXT}Other L2 Noise${C_RESET}             : ${C_WHITE}%8d${C_RESET}  %s %3d%%" "$OTH" "$o_bar" "$o_pct"
 
   if [[ "$TUI_DRAWN" -eq 1 ]]; then
     printf "\033[${TUI_LINES}A"
@@ -534,11 +596,25 @@ if (( TOT > 0 )); then
   o_pct=$((OTH * 100 / TOT))
 fi
 
-u_bar=$(make_bar "$u_pct" 12)
-a_bar=$(make_bar "$a_pct" 12)
-m_bar=$(make_bar "$m_pct" 12)
-i_bar=$(make_bar "$i_pct" 12)
-o_bar=$(make_bar "$o_pct" 12)
+UNI_INT=$(awk -v p="$UNI_PPS" 'BEGIN {printf "%.0f", p}')
+ARP_INT=$(awk -v p="$ARP_PPS" 'BEGIN {printf "%.0f", p}')
+MDNS_INT=$(awk -v p="$MDNS_PPS" 'BEGIN {printf "%.0f", p}')
+IP6_INT=$(awk -v p="$IP6_PPS" 'BEGIN {printf "%.0f", p}')
+OTH_INT=$(awk -v p="$OTH_PPS" 'BEGIN {printf "%.0f", p}')
+AVG_INT=$(awk -v p="$AVG_PPS" 'BEGIN {printf "%.0f", p}')
+
+cu=$(metric_color "unicast" "$UNI_INT" "$UNI")
+ca=$(metric_color "arp"     "$ARP_INT" "$ARP")
+cm=$(metric_color "other"   "$MDNS_INT" "$MDNS")
+ci=$(metric_color "other"   "$IP6_INT" "$IP6")
+co=$(metric_color "other"   "$OTH_INT" "$OTH")
+c_avg=$(overall_status_color "$UNI_INT" "$ARP_INT" "$AVG_INT")
+
+u_bar=$(make_bar "$u_pct" 12 "$cu")
+a_bar=$(make_bar "$a_pct" 12 "$ca")
+m_bar=$(make_bar "$m_pct" 12 "$cm")
+i_bar=$(make_bar "$i_pct" 12 "$ci")
+o_bar=$(make_bar "$o_pct" 12 "$co")
 
 # Clear live TUI rows to replace with clean final presentation card
 if [[ "$TUI_DRAWN" -eq 1 && -t 1 ]]; then
@@ -554,21 +630,21 @@ if [[ -t 1 ]]; then
 fi
 
 # Final Presentation Card
-printf -v f_sum1 "${C_DIM}Duration  :${C_RESET} ${C_WHITE}%-8s${C_RESET}  ${C_DIM}Volume:${C_RESET} ${C_WHITE}%-10s${C_RESET}  ${C_DIM}Drops:${C_RESET} ${C_WHITE}+%d${C_RESET}" "${ACTUAL_S}s" "$FINAL_SIZE" "$DROP_DELTA"
-printf -v f_sum2 "${C_DIM}Avg Flood :${C_RESET} ${C_WHITE}${C_BOLD}%-10s${C_RESET}  ${C_DIM}Peak :${C_RESET} ${C_WHITE}%-10s${C_RESET}  ${C_DIM}BW:${C_RESET} ${C_CYAN}%s${C_RESET}" "${AVG_PPS} pps" "${PEAK_PPS} pps" "$FINAL_BW"
-printf -v f_sum3 "${C_DIM}Waveform  :${C_RESET} ${C_CYAN}%s${C_RESET}  ${C_DIM}NET_RX:${C_RESET} ${C_WHITE}%s/s${C_RESET}" "$SPARK_STR" "$AVG_SIRQ_S"
+printf -v f_sum1 "${C_DIM}Duration  :${C_RESET} ${C_TEXT}%-8s${C_RESET}   ${C_DIM}Volume:${C_RESET} ${C_TEXT}%-10s${C_RESET}   ${C_DIM}Drops:${C_RESET} ${C_TEXT}+%d${C_RESET}" "${ACTUAL_S}s" "$FINAL_SIZE" "$DROP_DELTA"
+printf -v f_sum2 "${c_avg}●${C_RESET} ${C_DIM}Avg Flood:${C_RESET} ${C_WHITE}${C_BOLD}%-10s${C_RESET}  ${C_DIM}Peak:${C_RESET} ${C_TEXT}%-10s${C_RESET}   ${C_DIM}BW:${C_RESET} ${C_CYAN}%s${C_RESET}" "${AVG_PPS} pps" "${PEAK_PPS} pps" "$FINAL_BW"
+printf -v f_sum3 "${C_DIM}Waveform  :${C_RESET} ${C_CYAN}%s${C_RESET}   ${C_DIM}NET_RX:${C_RESET} ${C_TEXT}%s/s${C_RESET}" "$SPARK_STR" "$AVG_SIRQ_S"
 
 box_row "$f_sum1"
 box_row "$f_sum2"
 box_row "$f_sum3"
 box_sep
-box_row "${C_WHITE}${C_BOLD}TRAFFIC BREAKDOWN${C_RESET}                       ${C_DIM}PKTS      RATE      SHARE${C_RESET}"
+box_row "${C_WHITE}${C_BOLD}TRAFFIC BREAKDOWN${C_RESET}                          ${C_DIM}PKTS      RATE       SHARE${C_RESET}"
 
-printf -v f_u "${C_RED}●${C_RESET} Foreign Unicast (CAM Leak) %8d  %6s/s ${C_RED}%s${C_RESET} %3d%%" "$UNI" "$UNI_PPS" "$u_bar" "$u_pct"
-printf -v f_a "${C_YELLOW}●${C_RESET} ARP Broadcast Storm        %8d  %6s/s ${C_YELLOW}%s${C_RESET} %3d%%" "$ARP" "$ARP_PPS" "$a_bar" "$a_pct"
-printf -v f_m "${C_BLUE}●${C_RESET} mDNS Multicast (UDP 5353)  %8d  %6s/s ${C_BLUE}%s${C_RESET} %3d%%" "$MDNS" "$MDNS_PPS" "$m_bar" "$m_pct"
-printf -v f_i "${C_PURPLE}●${C_RESET} IPv6 / ICMPv6 Noise        %8d  %6s/s ${C_PURPLE}%s${C_RESET} %3d%%" "$IP6" "$IP6_PPS" "$i_bar" "$i_pct"
-printf -v f_o "${C_DIM}●${C_RESET} Other L2 Noise             %8d  %6s/s ${C_DIM}%s${C_RESET} %3d%%" "$OTH" "$OTH_PPS" "$o_bar" "$o_pct"
+printf -v f_u "${cu}●${C_RESET} ${C_TEXT}Foreign Unicast (CAM Leak)${C_RESET}  ${C_WHITE}%8d${C_RESET}  %6s/s  %s %3d%%" "$UNI" "$UNI_PPS" "$u_bar" "$u_pct"
+printf -v f_a "${ca}●${C_RESET} ${C_TEXT}ARP Broadcast Storm${C_RESET}         ${C_WHITE}%8d${C_RESET}  %6s/s  %s %3d%%" "$ARP" "$ARP_PPS" "$a_bar" "$a_pct"
+printf -v f_m "${cm}●${C_RESET} ${C_TEXT}mDNS Multicast (UDP 5353)${C_RESET}   ${C_WHITE}%8d${C_RESET}  %6s/s  %s %3d%%" "$MDNS" "$MDNS_PPS" "$m_bar" "$m_pct"
+printf -v f_i "${ci}●${C_RESET} ${C_TEXT}IPv6 / ICMPv6 Noise${C_RESET}         ${C_WHITE}%8d${C_RESET}  %6s/s  %s %3d%%" "$IP6" "$IP6_PPS" "$i_bar" "$i_pct"
+printf -v f_o "${co}●${C_RESET} ${C_TEXT}Other L2 Noise${C_RESET}              ${C_WHITE}%8d${C_RESET}  %6s/s  %s %3d%%" "$OTH" "$OTH_PPS" "$o_bar" "$o_pct"
 
 box_row "$f_u"
 box_row "$f_a"
@@ -583,20 +659,17 @@ fi
 
 box_sep
 
-UNI_INT=$(awk -v p="$UNI_PPS" 'BEGIN {printf "%.0f", p}')
-ARP_INT=$(awk -v p="$ARP_PPS" 'BEGIN {printf "%.0f", p}')
-
 if (( UNI_INT >= 20 )); then
-  box_row "${C_RED}${C_BOLD}✖ STATUS: CRITICAL CAM TABLE OVERFLOW / L2 LEAKAGE${C_RESET}"
+  box_row "${C_RED}${C_BOLD}● STATUS: CRITICAL CAM TABLE OVERFLOW / L2 LEAKAGE${C_RESET}"
   box_row "${C_DIM}Heavy neighbor unicast (${UNI_PPS} pps) is flooding the VM port.${C_RESET}"
 elif (( ARP_INT >= 1500 )); then
-  box_row "${C_RED}${C_BOLD}✖ STATUS: SEVERE ARP BROADCAST STORM${C_RESET}"
+  box_row "${C_RED}${C_BOLD}● STATUS: SEVERE ARP BROADCAST STORM${C_RESET}"
   box_row "${C_DIM}Extreme L2 broadcast flood (${ARP_PPS} pps) on the shared bridge.${C_RESET}"
 elif (( ARP_INT >= 300 )); then
-  box_row "${C_YELLOW}${C_BOLD}▲ STATUS: HIGH ARP BROADCAST STORM${C_RESET}"
+  box_row "${C_YELLOW}${C_BOLD}● STATUS: HIGH ARP BROADCAST STORM${C_RESET}"
   box_row "${C_DIM}Unisolated L2 bridge (${ARP_PPS} pps ARP Who-Has flood).${C_RESET}"
 elif (( ARP_INT >= 50 || UNI_INT >= 3 )); then
-  box_row "${C_YELLOW}${C_BOLD}▲ STATUS: MODERATE L2 BACKGROUND NOISE${C_RESET}"
+  box_row "${C_YELLOW}${C_BOLD}● STATUS: MODERATE L2 BACKGROUND NOISE${C_RESET}"
   box_row "${C_DIM}Noticeable L2 leakage (${AVG_PPS} pps), monitor during peak hours.${C_RESET}"
 else
   box_row "${C_GREEN}${C_BOLD}● STATUS: CLEAN L2 ISOLATION${C_RESET}"
