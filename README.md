@@ -33,7 +33,7 @@ curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdo
 ├────────────────────────────────────────────────────────────────────────┤
 │ Duration  : 30.00s     Volume: 2.54 MB      Drops: +0                  │
 │ ● Avg Flood: 2122.3 pps  Peak: 2490 pps     BW: 693.6 Kbps             │
-│ Waveform  : ▅▆▆▇▆▅▆▇█▇▆▆▅▆▇▆▅▆▇▆▅▆▇█▇▆▅▆▇▆▅▆▇▆▅▆   NET_RX: 2340/s      │
+│ Waveform  : ▅▆▆▇▆▅▆▇█▇▆▆▅▆▇▆▅▆▇▆   NET_RX: 2340/s      │
 ├────────────────────────────────────────────────────────────────────────┤
 │ TRAFFIC BREAKDOWN                          PKTS      RATE       SHARE  │
 │ ● Foreign Unicast (CAM Leak)       242     8.1/s  ░░░░░░░░░░░░   0%    │
