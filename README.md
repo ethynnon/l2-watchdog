@@ -29,11 +29,11 @@ curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdo
 │ L2-WATCHDOG v2.0.1  // Foreign L2 Leakage & ARP Storm Telemetry        │
 ├────────────────────────────────────────────────────────────────────────┤
 │ Interface : eth0 (virtio_net)   MAC: 52:54:00:c8:78:8a                 │
-│ Host IP   : 13.143.176.165   GW: 13.143.176.1   Mode: no-promisc       │
+│ Host IP   : 123.123.123.123 GW: 123.123.123.123 Mode: no-promisc       │
 ├────────────────────────────────────────────────────────────────────────┤
 │ Duration  : 30.00s     Volume: 2.54 MB      Drops: +0                  │
 │ ● Avg Flood: 2122.3 pps  Peak: 2490 pps     BW: 693.6 Kbps             │
-│ Waveform  : ▅▆▆▇▆▅▆▇█▇▆▆▅▆▇▆▅▆▇▆   NET_RX: 2340/s      │
+│ Waveform  : ▅▆▆▇▆▅▆▇█▇▆▆▅▆▇▆    NET_RX: 2340/s             │
 ├────────────────────────────────────────────────────────────────────────┤
 │ TRAFFIC BREAKDOWN                          PKTS      RATE       SHARE  │
 │ ● Foreign Unicast (CAM Leak)       242     8.1/s  ░░░░░░░░░░░░   0%    │
@@ -41,7 +41,7 @@ curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdo
 │ ● mDNS Multicast (UDP 5353)          1     0.0/s  ░░░░░░░░░░░░   0%    │
 │ ● IPv6 / ICMPv6 Noise              109     3.6/s  ░░░░░░░░░░░░   0%    │
 │ ● Other L2 Noise                     1     0.0/s  ░░░░░░░░░░░░   0%    │
-│ Top ARP Target IP: 13.143.178.44   (1420 Who-Has requests)             │
+│ Top ARP Target IP: 198.198.198.198   (1420 Who-Has requests)           │
 ├────────────────────────────────────────────────────────────────────────┤
 │ ● STATUS: SEVERE ARP BROADCAST STORM                                   │
 │ Extreme L2 broadcast flood (2110.5 pps) on the shared bridge.          │
