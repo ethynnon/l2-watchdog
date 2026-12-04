@@ -1,38 +1,65 @@
 # l2-watchdog
 
-Automated **L2 Leakage**, **CAM Table Overflow**, and **ARP Broadcast Storm** analyzer for Linux VPS / Dedicated nodes (with live TUI progress and optional `nftables netdev ingress` early-drop shield).
+> Real-time **L2 Leakage**, **CAM Table Overflow**, and **ARP Broadcast Storm** telemetry analyzer for Linux VPS & Dedicated nodes.
 
-## Quick Start (One-liner)
+Non-intrusive, read-only diagnostic tool with a live 10 FPS terminal UI, real-time pps waveform sparkline, kernel `NET_RX` softirq tracking, and NIC RX drop counters.
 
-Run a 30-second non-promiscuous L2 diagnostic on any Linux server:
+---
+
+## Quick Start
+
+Run a 30-second diagnostic on any Linux server with a single command:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdog.sh | sudo bash
 ```
 
-### Custom Duration (e.g. 60 seconds)
+### Options
 
 ```bash
+# Custom capture duration (e.g. 60 seconds)
 curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdog.sh | sudo bash -s -- -d 60
+
+# Specific network interface
+curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdog.sh | sudo bash -s -- -i ens3
 ```
 
-### Enable Local Early-Drop Shield (`nftables netdev ingress`)
+---
 
-Drops foreign ARP broadcasts, foreign unicast (`meta pkttype other` / CAM leakage), and IPv6 noise **at the NIC driver hook** before the Linux kernel routing/ARP stack processes them, plus hardens `sysctl` (`arp_ignore=1`, `arp_accept=0`):
+## Preview
 
-```bash
-curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdog.sh | sudo bash -s -- --protect
+```text
+╭────────────────────────────────────────────────────────────────────╮
+│ L2-WATCHDOG v2.0.0  // Foreign L2 Leakage & ARP Storm Telemetry    │
+├────────────────────────────────────────────────────────────────────┤
+│ Interface : eth0 (virtio_net)   MAC: 52:54:00:xx:xx:xx             │
+│ Host IP   : 13.143.176.165   GW: 13.143.176.1   Mode: -p (no-prom) │
+├────────────────────────────────────────────────────────────────────┤
+│ Duration  : 30.00s    Volume: 2.54 MB     Drops: +0                │
+│ Avg Flood : 2122.3 pps  Peak : 2490 pps    BW: 693.6 Kbps          │
+│ Waveform  : ▅▆▆▇▆▅▆▇█▇▆▆▅▆▇▆▅▆▇▆▅▆▇█▇▆▅▆▇▆▅▆▇▆▅▆  NET_RX: 2340/s   │
+├────────────────────────────────────────────────────────────────────┤
+│ TRAFFIC BREAKDOWN                         PKTS       RATE    SHARE │
+│ ● Foreign Unicast (CAM Leak)       242     8.1/s  ░░░░░░░░░░░░   0%│
+│ ● ARP Broadcast Storm            63316  2110.5/s  ████████████  99%│
+│ ● mDNS Multicast (UDP 5353)          1     0.0/s  ░░░░░░░░░░░░   0%│
+│ ● IPv6 / ICMPv6 Noise              109     3.6/s  ░░░░░░░░░░░░   0%│
+│ ● Other L2 Noise                     1     0.0/s  ░░░░░░░░░░░░   0%│
+│ Top ARP Target IP: 13.143.178.44   (1420 Who-Has requests)         │
+├────────────────────────────────────────────────────────────────────┤
+│ ▲ STATUS: HIGH ARP BROADCAST STORM                                 │
+│ Unisolated L2 bridge (2110.5 pps ARP Who-Has flood).               │
+╰────────────────────────────────────────────────────────────────────╯
 ```
 
-To remove the shield:
+---
 
-```bash
-curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdog.sh | sudo bash -s -- --unprotect
-```
+## Metrics Explained
 
-## What It Detects
-
-* **Foreign Unicast (CAM Leakage):** Neighbor VM traffic leaking into your port due to switch/bridge MAC table overflow. Even 200–400 pps of full-MTU (1500B) neighbor frames can saturate `virtio` RX queues and cause packet drops / video & QUIC stuttering.
-* **ARP Broadcast Storm:** Unisolated L2 subnets flooding your NIC with `ARP Who-has` broadcasts for dead/scanned IPs.
-* **mDNS (UDP 5353) & IPv6/ICMPv6 Noise:** Multicast chatter from unisolated neighbor VMs.
-* **Live Kernel Metrics:** `NET_RX` softirq rate (`/proc/softirqs`) and NIC `rx_dropped` / `rx_missed_errors`.
+| Metric | Meaning |
+| :--- | :--- |
+| **Foreign Unicast (CAM Leak)** | Frames addressed to neighbor VMs leaking into your port due to switch/bridge MAC table overflow. High rates (20+ pps of full-MTU frames) saturate `virtio` queues and cause TCP/QUIC stuttering. |
+| **ARP Broadcast Storm** | Unisolated L2 subnets flooding your NIC with `ARP Who-Has` broadcasts for scanned or unassigned IPs. |
+| **mDNS / IPv6 Noise** | Multicast chatter (UDP 5353, Neighbor Discovery, Router Advertisements) leaking across neighbors. |
+| **Waveform & Peak** | Live 10 FPS pps sparkline and burst peak recorded during the capture window. |
+| **NET_RX & Drops** | Kernel `NET_RX` softirq rate (`/proc/softirqs`) and hardware/driver `rx_dropped` + `rx_missed_errors`. |
