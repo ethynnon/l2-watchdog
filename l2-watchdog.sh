@@ -1,28 +1,33 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # l2-watchdog — L2 Leakage, CAM Overflow & ARP Broadcast Storm Analyzer
-# Automated diagnostic & early-drop protection for Linux VPS / Dedicated Nodes
+# Read-only real-time network telemetry for Linux VPS / Dedicated Nodes
 # ==============================================================================
 set -u
+export LC_ALL=C.UTF-8 2>/dev/null || export LC_ALL=en_US.UTF-8 2>/dev/null || true
+shopt -s extglob
 
-VERSION="1.0.0"
+VERSION="2.0.0"
 DURATION="${DURATION:-30}"
 IFACE=""
-MODE="scan"
 
-# Colors (disable if not a TTY)
+# 256-color / ANSI palette (broadly compatible across Termius, iTerm2, WT, tmux)
 if [[ -t 1 ]]; then
   C_RESET=$'\033[0m'
   C_BOLD=$'\033[1m'
-  C_DIM=$'\033[2m'
-  C_RED=$'\033[31m'
-  C_GREEN=$'\033[32m'
-  C_YELLOW=$'\033[33m'
-  C_BLUE=$'\033[34m'
-  C_CYAN=$'\033[36m'
+  C_DIM=$'\033[38;5;244m'
+  C_BORDER=$'\033[38;5;39m'
+  C_CYAN=$'\033[38;5;45m'
+  C_GREEN=$'\033[38;5;48m'
+  C_YELLOW=$'\033[38;5;220m'
+  C_ORANGE=$'\033[38;5;208m'
+  C_RED=$'\033[38;5;196m'
+  C_BLUE=$'\033[38;5;75m'
+  C_PURPLE=$'\033[38;5;141m'
   C_WHITE=$'\033[97m'
 else
-  C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN="" C_WHITE=""
+  C_RESET="" C_BOLD="" C_DIM="" C_BORDER="" C_CYAN="" C_GREEN=""
+  C_YELLOW="" C_ORANGE="" C_RED="" C_BLUE="" C_PURPLE="" C_WHITE=""
 fi
 
 usage() {
@@ -36,8 +41,6 @@ Usage:
 Options:
   -d, --duration <sec>     Capture duration in seconds (default: 30)
   -i, --interface <iface>  Network interface to inspect (default: auto-detect)
-      --protect            Enable early nftables netdev ingress filter + sysctl ARP hardening
-      --unprotect          Remove nftables netdev l2_watchdog table
   -h, --help               Show this help message
 EOF
 }
@@ -53,14 +56,6 @@ while [[ $# -gt 0 ]]; do
       [[ -n "${2:-}" ]] || { echo "Error: --interface requires a device name." >&2; exit 1; }
       IFACE="$2"
       shift 2
-      ;;
-    --protect)
-      MODE="protect"
-      shift
-      ;;
-    --unprotect)
-      MODE="unprotect"
-      shift
       ;;
     -h|--help)
       usage
@@ -107,74 +102,7 @@ GATEWAY=$(ip -4 route show default dev "$IFACE" 2>/dev/null | awk '{for(i=1;i<=N
 GATEWAY="${GATEWAY:-N/A}"
 DRIVER=$(basename "$(readlink -f "/sys/class/net/$IFACE/device/driver" 2>/dev/null)" 2>/dev/null || echo "virtual")
 
-# --unprotect mode
-if [[ "$MODE" == "unprotect" ]]; then
-  if command -v nft >/dev/null 2>&1; then
-    if nft list table netdev l2_watchdog >/dev/null 2>&1; then
-      nft delete table netdev l2_watchdog
-      echo -e "${C_GREEN}[OK]${C_RESET} Removed nftables table ${C_BOLD}netdev l2_watchdog${C_RESET}."
-    else
-      echo -e "${C_YELLOW}[INFO]${C_RESET} Table ${C_BOLD}netdev l2_watchdog${C_RESET} is not active."
-    fi
-  else
-    echo -e "${C_RED}[ERROR]${C_RESET} nftables (nft) is not installed." >&2
-    exit 1
-  fi
-  exit 0
-fi
-
-# --protect mode
-if [[ "$MODE" == "protect" ]]; then
-  if ! command -v nft >/dev/null 2>&1; then
-    echo -e "${C_YELLOW}[INFO]${C_RESET} Installing nftables..."
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq nftables >/dev/null
-  fi
-
-  IP_SET=$(IFS=", "; echo "${IPV4_LIST[*]}")
-  echo -e "${C_CYAN}[INFO]${C_RESET} Applying early-drop shield on ${C_BOLD}${IFACE}${C_RESET} (IP: ${PRIMARY_IP})..."
-
-  # Safety rollback timer for 120s in case of SSH lock-out
-  if command -v systemd-run >/dev/null 2>&1; then
-    systemctl stop l2-watchdog-rollback.timer >/dev/null 2>&1 || true
-    systemctl reset-failed l2-watchdog-rollback >/dev/null 2>&1 || true
-    systemd-run --on-active=120 --unit=l2-watchdog-rollback nft delete table netdev l2_watchdog >/dev/null 2>&1 || true
-  fi
-
-  nft delete table netdev l2_watchdog >/dev/null 2>&1 || true
-  nft -f - <<EOF
-table netdev l2_watchdog {
-    chain ingress {
-        type filter hook ingress device "$IFACE" priority -500; policy accept;
-
-        # Drop foreign ARP requests/replies not targeting our IP(s)
-        arp daddr ip != { $IP_SET } counter drop
-
-        # Drop foreign unicast (CAM leakage not destined to our MAC)
-        meta pkttype other counter drop
-
-        # Drop incoming IPv6/ICMPv6 noise if IPv6 is disabled on the node
-        meta protocol ip6 counter drop
-    }
-}
-EOF
-
-  # Sysctl ARP table hardening
-  sysctl -w net.ipv4.conf.all.arp_ignore=1 >/dev/null 2>&1 || true
-  sysctl -w "net.ipv4.conf.${IFACE}.arp_ignore=1" >/dev/null 2>&1 || true
-  sysctl -w net.ipv4.conf.all.arp_accept=0 >/dev/null 2>&1 || true
-  sysctl -w "net.ipv4.conf.${IFACE}.arp_accept=0" >/dev/null 2>&1 || true
-
-  if command -v systemd-run >/dev/null 2>&1; then
-    systemctl stop l2-watchdog-rollback.timer >/dev/null 2>&1 || true
-    systemctl reset-failed l2-watchdog-rollback >/dev/null 2>&1 || true
-  fi
-
-  echo -e "${C_GREEN}[OK]${C_RESET} Early-drop table ${C_BOLD}netdev l2_watchdog${C_RESET} & sysctl ARP hardening applied!"
-  echo -e "${C_DIM}Note: tcpdump captures before netdev ingress; verify dropped packets via: sudo nft list table netdev l2_watchdog${C_RESET}"
-  exit 0
-fi
-
-# Ensure tcpdump is installed for scan mode
+# Ensure tcpdump is installed
 if ! command -v tcpdump >/dev/null 2>&1; then
   echo -e "${C_YELLOW}[INFO]${C_RESET} tcpdump not found. Installing..."
   if command -v apt-get >/dev/null 2>&1; then
@@ -197,13 +125,35 @@ for ((i=1; i<${#ALL_HOSTS[@]}; i++)); do
 done
 BPF_FILTER="not (${BPF_EXPR})"
 
-# Check nftables netdev shield status
-SHIELD_STATUS="${C_DIM}OFF${C_RESET}"
-if command -v nft >/dev/null 2>&1 && nft list table netdev l2_watchdog >/dev/null 2>&1; then
-  SHIELD_STATUS="${C_GREEN}ACTIVE (netdev ingress)${C_RESET}"
-fi
+# Box drawing helpers (fixed 70 chars outer width: 66 inner chars)
+BOX_INNER=66
+H_LINE="────────────────────────────────────────────────────────────────────"
 
-# Helpers for kernel stats
+box_top() {
+  printf "\033[2K${C_BORDER}╭%s╮${C_RESET}\n" "$H_LINE"
+}
+
+box_sep() {
+  printf "\033[2K${C_BORDER}├%s┤${C_RESET}\n" "$H_LINE"
+}
+
+box_bottom() {
+  printf "\033[2K${C_BORDER}╰%s╯${C_RESET}\n" "$H_LINE"
+}
+
+box_row() {
+  local raw="$1"
+  local plain="${raw//$'\033'\[+([0-9;])m/}"
+  local len="${#plain}"
+  local pad_len=$((BOX_INNER - len))
+  local pad=""
+  if (( pad_len > 0 )); then
+    printf -v pad "%*s" "$pad_len" ""
+  fi
+  printf "\033[2K${C_BORDER}│${C_RESET} %s%s ${C_BORDER}│${C_RESET}\n" "$raw" "$pad"
+}
+
+# Helpers for kernel stats & formatting
 get_uptime_ms() {
   awk '{printf "%.0f", $1 * 1000}' /proc/uptime
 }
@@ -249,16 +199,50 @@ make_bar() {
     if (p > 100) p = 100;
     filled = int((p * w) / 100 + 0.5);
     s = "";
-    for (i = 0; i < filled; i++) s = s "#";
-    for (i = filled; i < w; i++) s = s "-";
+    for (i = 0; i < filled; i++) s = s "█";
+    for (i = filled; i < w; i++) s = s "░";
     printf "%s", s;
   }'
 }
 
-TMP_DIR=$(mktemp -d /tmp/l2-watchdog.XXXXXX)
+# Sparkline buffer (36 points)
+SPARK_LEN=36
+SPARK_HIST=()
+for ((i=0; i<SPARK_LEN; i++)); do
+  SPARK_HIST+=(0)
+done
+
+push_spark() {
+  local val="$1"
+  SPARK_HIST=("${SPARK_HIST[@]:1}" "$val")
+}
+
+render_spark() {
+  local peak="$1"
+  local blocks=('▁' '▂' '▃' '▄' '▅' '▆' '▇' '█')
+  local out=""
+  local max_v="$peak"
+  (( max_v < 10 )) && max_v=10
+  for v in "${SPARK_HIST[@]}"; do
+    if (( v <= 0 )); then
+      out+="▁"
+    else
+      local idx=$(( v * 7 / max_v ))
+      (( idx > 7 )) && idx=7
+      (( idx < 0 )) && idx=0
+      out+="${blocks[$idx]}"
+    fi
+  done
+  printf "%s" "$out"
+}
+
+# Use RAM-backed /dev/shm if available to eliminate disk I/O at 10 FPS
+SHM_BASE="/tmp"
+[[ -d "/dev/shm" && -w "/dev/shm" ]] && SHM_BASE="/dev/shm"
+TMP_DIR=$(mktemp -d "${SHM_BASE}/l2-watchdog.XXXXXX")
 STATE_FILE="${TMP_DIR}/state"
 TOP_ARP_FILE="${TMP_DIR}/top_arp"
-echo "0 0 0 0 0 0 0" > "$STATE_FILE"
+echo "0 0 0 0 0 0 0 OK" > "$STATE_FILE"
 echo "N/A 0" > "$TOP_ARP_FILE"
 
 CAPTURE_PID=""
@@ -278,26 +262,46 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
-# Header banner
-echo ""
-echo -e "${C_CYAN}${C_BOLD}==================================================================${C_RESET}"
-echo -e "${C_WHITE}${C_BOLD}  L2-WATCHDOG v${VERSION}${C_RESET} ${C_DIM}// Foreign L2 Leakage & ARP Storm Analyzer${C_RESET}"
-echo -e "${C_CYAN}${C_BOLD}==================================================================${C_RESET}"
-echo -e "  Interface : ${C_BOLD}${IFACE}${C_RESET} (${DRIVER})   MAC: ${C_DIM}${OUR_MAC}${C_RESET}"
-echo -e "  Host IP   : ${C_BOLD}${PRIMARY_IP}${C_RESET}   Gateway: ${C_DIM}${GATEWAY}${C_RESET}"
-echo -e "  BPF Mode  : ${C_GREEN}-p (no-promisc)${C_RESET}   Shield: ${SHIELD_STATUS}"
-echo -e "  Duration  : ${C_BOLD}${DURATION}s${C_RESET}"
-echo -e "${C_CYAN}------------------------------------------------------------------${C_RESET}"
+if [[ -t 1 ]]; then
+  printf '\033[?25l'
+fi
 
-# Start tcpdump -> POSIX/mawk parser pipeline in background
+# Animated pre-flight check (TTY only)
+if [[ -t 1 ]]; then
+  echo ""
+  local_steps=(
+    "Interface & Driver   : ${IFACE} (${DRIVER})"
+    "Host IPv4 & Gateway  : ${PRIMARY_IP} -> ${GATEWAY}"
+    "BPF Capture Filter   : -p (no-promisc), excluding ${#ALL_HOSTS[@]} host IP(s)"
+    "Telemetry Engine     : tcpdump + POSIX awk + /proc/softirqs"
+  )
+  for step in "${local_steps[@]}"; do
+    printf "  ${C_CYAN}⠋${C_RESET} %s\r" "$step"
+    sleep 0.07
+    printf "\033[2K  ${C_GREEN}✓${C_RESET} ${C_DIM}%s${C_RESET}\n" "$step"
+  done
+  sleep 0.12
+  printf "\033[4A"
+  for ((i=0; i<4; i++)); do printf "\033[2K\n"; done
+  printf "\033[4A"
+fi
+
+# Static top card header
+echo ""
+box_top
+box_row "${C_WHITE}${C_BOLD}L2-WATCHDOG${C_RESET} ${C_CYAN}v${VERSION}${C_RESET}  ${C_DIM}// Foreign L2 Leakage & ARP Storm Telemetry${C_RESET}"
+box_sep
+box_row "${C_DIM}Interface :${C_RESET} ${C_WHITE}${C_BOLD}${IFACE}${C_RESET} ${C_DIM}(${DRIVER})${C_RESET}   ${C_DIM}MAC:${C_RESET} ${OUR_MAC}"
+box_row "${C_DIM}Host IP   :${C_RESET} ${C_WHITE}${C_BOLD}${PRIMARY_IP}${C_RESET}   ${C_DIM}GW:${C_RESET} ${GATEWAY}   ${C_DIM}Mode:${C_RESET} ${C_GREEN}-p (no-promisc)${C_RESET}"
+box_sep
+
+# Start tcpdump -> POSIX/mawk parser pipeline in background (zero child processes per frame)
 (
   timeout --signal=INT "${DURATION}" tcpdump -l -p -e -nn -tt -i "$IFACE" "$BPF_FILTER" </dev/null 2>/dev/null | \
   awk -v our_mac="$OUR_MAC" -v state_file="$STATE_FILE" -v top_file="$TOP_ARP_FILE" '
   BEGIN {
     total=0; bytes=0; arp=0; unicast=0; mdns=0; ipv6=0; other=0;
     last_dump=0;
-    tmp_s = state_file ".tmp";
-    tmp_a = top_file ".tmp";
   }
   {
     ts = $1 + 0;
@@ -331,17 +335,15 @@ echo -e "${C_CYAN}--------------------------------------------------------------
       other++;
     }
 
-    if (ts - last_dump >= 0.25) {
+    if (ts - last_dump >= 0.10) {
       last_dump = ts;
-      printf "%d %d %d %d %d %d %d\n", total, bytes, arp, unicast, mdns, ipv6, other > tmp_s;
-      close(tmp_s);
-      system("mv -f " tmp_s " " state_file);
+      printf "%d %d %d %d %d %d %d OK\n", total, bytes, arp, unicast, mdns, ipv6, other > state_file;
+      close(state_file);
     }
   }
   END {
-    printf "%d %d %d %d %d %d %d\n", total, bytes, arp, unicast, mdns, ipv6, other > tmp_s;
-    close(tmp_s);
-    system("mv -f " tmp_s " " state_file);
+    printf "%d %d %d %d %d %d %d OK\n", total, bytes, arp, unicast, mdns, ipv6, other > state_file;
+    close(state_file);
 
     max_ip = "N/A"; max_cnt = 0;
     for (ip in arp_src) {
@@ -350,9 +352,8 @@ echo -e "${C_CYAN}--------------------------------------------------------------
         max_ip = ip;
       }
     }
-    printf "%s %d\n", max_ip, max_cnt > tmp_a;
-    close(tmp_a);
-    system("mv -f " tmp_a " " top_file);
+    printf "%s %d\n", max_ip, max_cnt > top_file;
+    close(top_file);
   }'
 ) &
 CAPTURE_PID=$!
@@ -363,47 +364,37 @@ START_SOFTIRQ=$(get_net_rx_softirq)
 START_DROPS=$(get_rx_drops)
 
 PREV_TOTAL=0
-PREV_BYTES=0
 PREV_MS=$START_MS
 PREV_SOFTIRQ=$START_SOFTIRQ
+PEAK_PPS=0
+TOT=0 TOT_BYTES=0 ARP=0 UNI=0 MDNS=0 IP6=0 OTH=0
 
-SPINNER_CHARS=('|' '/' '-' '\')
+BRAILLE=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
 SPIN_IDX=0
 TUI_LINES=12
-
-if [[ -t 1 ]]; then
-  printf '\033[?25l'
-fi
 
 draw_tui() {
   local elapsed_s="$1"
   local pct="$2"
   local spin="$3"
-  local tot="$4"
-  local tot_bytes="$5"
-  local arp="$6"
-  local uni="$7"
-  local mdns="$8"
-  local ip6="$9"
-  local oth="${10}"
-  local inst_pps="${11}"
-  local avg_pps="${12}"
-  local bw_str="${13}"
-  local rx_sirq_s="${14}"
-  local drop_delta="${15}"
+  local inst_pps="$4"
+  local avg_pps="$5"
+  local peak_pps="$6"
+  local bw_str="$7"
+  local rx_sirq_s="$8"
+  local drop_delta="$9"
+  local spark="${10}"
 
   local bar
-  bar=$(make_bar "$pct" 28)
+  bar=$(make_bar "$pct" 34)
 
-  local u_pct a_pct m_pct i_pct o_pct
-  if [[ "$tot" -gt 0 ]]; then
-    u_pct=$((uni * 100 / tot))
-    a_pct=$((arp * 100 / tot))
-    m_pct=$((mdns * 100 / tot))
-    i_pct=$((ip6 * 100 / tot))
-    o_pct=$((oth * 100 / tot))
-  else
-    u_pct=0; a_pct=0; m_pct=0; i_pct=0; o_pct=0
+  local u_pct=0 a_pct=0 m_pct=0 i_pct=0 o_pct=0
+  if (( TOT > 0 )); then
+    u_pct=$((UNI * 100 / TOT))
+    a_pct=$((ARP * 100 / TOT))
+    m_pct=$((MDNS * 100 / TOT))
+    i_pct=$((IP6 * 100 / TOT))
+    o_pct=$((OTH * 100 / TOT))
   fi
 
   local u_bar a_bar m_bar i_bar o_bar
@@ -413,63 +404,89 @@ draw_tui() {
   i_bar=$(make_bar "$i_pct" 14)
   o_bar=$(make_bar "$o_pct" 14)
 
-  if [[ "$TUI_DRAWN" -eq 1 && -t 1 ]]; then
+  local rate_color="$C_GREEN"
+  local inst_int="${inst_pps%.*}"
+  (( inst_int >= 300 )) && rate_color="$C_YELLOW"
+  (( inst_int >= 1200 )) && rate_color="$C_RED"
+
+  local line_prog line_spark line_rate line_kern
+  printf -v line_prog  "${C_CYAN}%s${C_RESET} ${C_GREEN}%s${C_RESET} ${C_WHITE}${C_BOLD}%3d%%${C_RESET}  ${C_DIM}(%5.1fs / %ds)${C_RESET}" "$spin" "$bar" "$pct" "$elapsed_s" "$DURATION"
+  printf -v line_spark "${C_DIM}Wave:${C_RESET} ${C_CYAN}%s${C_RESET}   ${C_DIM}Peak:${C_RESET} ${C_WHITE}%5d pps${C_RESET}" "$spark" "$peak_pps"
+  printf -v line_rate  "${C_DIM}Rate:${C_RESET} ${rate_color}${C_BOLD}%7s pps${C_RESET}  ${C_DIM}Avg:${C_RESET} ${C_WHITE}%7s pps${C_RESET}  ${C_DIM}BW:${C_RESET} ${C_WHITE}%10s${C_RESET}" "$inst_pps" "$avg_pps" "$bw_str"
+  printf -v line_kern  "${C_DIM}Kern:${C_RESET} ${C_WHITE}%6s sirq/s${C_RESET}  ${C_DIM}Drops:${C_RESET} ${C_WHITE}+%-5d${C_RESET}  ${C_DIM}Pkts:${C_RESET} ${C_WHITE}%8d${C_RESET}" "$rx_sirq_s" "$drop_delta" "$TOT"
+
+  local r_u r_a r_m r_i r_o
+  printf -v r_u "${C_RED}●${C_RESET} Foreign Unicast (CAM Leak) : %8d  ${C_RED}%s${C_RESET} %3d%%" "$UNI" "$u_bar" "$u_pct"
+  printf -v r_a "${C_YELLOW}●${C_RESET} ARP Broadcast Storm        : %8d  ${C_YELLOW}%s${C_RESET} %3d%%" "$ARP" "$a_bar" "$a_pct"
+  printf -v r_m "${C_BLUE}●${C_RESET} mDNS Multicast (UDP 5353)  : %8d  ${C_BLUE}%s${C_RESET} %3d%%" "$MDNS" "$m_bar" "$m_pct"
+  printf -v r_i "${C_PURPLE}●${C_RESET} IPv6 / ICMPv6 Noise        : %8d  ${C_PURPLE}%s${C_RESET} %3d%%" "$IP6" "$i_bar" "$i_pct"
+  printf -v r_o "${C_DIM}●${C_RESET} Other L2 Noise             : %8d  ${C_DIM}%s${C_RESET} %3d%%" "$OTH" "$o_bar" "$o_pct"
+
+  if [[ "$TUI_DRAWN" -eq 1 ]]; then
     printf "\033[${TUI_LINES}A"
   fi
 
-  if [[ -t 1 ]]; then
-    printf "\033[2K  ${C_CYAN}[%s]${C_RESET} [${C_GREEN}%s${C_RESET}] ${C_BOLD}%3d%%${C_RESET}  (%4.1fs / %ds)\n" "$spin" "$bar" "$pct" "$elapsed_s" "$DURATION"
-    printf "\033[2K  Live Rate : ${C_BOLD}${C_YELLOW}%7s pps${C_RESET}   Avg: ${C_BOLD}%7s pps${C_RESET}   Noise BW: ${C_BOLD}%s${C_RESET}\n" "$inst_pps" "$avg_pps" "$bw_str"
-    printf "\033[2K  Kernel RX : ${C_BOLD}%7s softirq/s${C_RESET}   NIC Drops: ${C_BOLD}+%d${C_RESET}   Total Pkts: ${C_BOLD}%d${C_RESET}\n" "$rx_sirq_s" "$drop_delta" "$tot"
-    printf "\033[2K  ${C_DIM}----------------------------------------------------------------${C_RESET}\n"
-    printf "\033[2K  ${C_RED}*${C_RESET} Foreign Unicast (CAM Leak) : %7d  [%s] %3d%%\n" "$uni" "$u_bar" "$u_pct"
-    printf "\033[2K  ${C_YELLOW}*${C_RESET} ARP Broadcast Storm        : %7d  [%s] %3d%%\n" "$arp" "$a_bar" "$a_pct"
-    printf "\033[2K  ${C_BLUE}*${C_RESET} mDNS Multicast (UDP 5353)  : %7d  [%s] %3d%%\n" "$mdns" "$m_bar" "$m_pct"
-    printf "\033[2K  ${C_CYAN}*${C_RESET} IPv6 / ICMPv6 Noise        : %7d  [%s] %3d%%\n" "$ip6" "$i_bar" "$i_pct"
-    printf "\033[2K  ${C_DIM}*${C_RESET} Other L2 Noise             : %7d  [%s] %3d%%\n" "$oth" "$o_bar" "$o_pct"
-    printf "\033[2K  ${C_DIM}----------------------------------------------------------------${C_RESET}\n"
-    printf "\033[2K  ${C_DIM}Capturing without promiscuous mode (-p). Press Ctrl+C to abort.${C_RESET}\n"
-    printf "\033[2K\n"
-    TUI_DRAWN=1
-  fi
+  box_row "$line_prog"
+  box_row "$line_spark"
+  box_row "$line_rate"
+  box_row "$line_kern"
+  box_sep
+  box_row "$r_u"
+  box_row "$r_a"
+  box_row "$r_m"
+  box_row "$r_i"
+  box_row "$r_o"
+  box_bottom
+  printf "\033[2K  ${C_DIM}Sampling L2 frames... Press Ctrl+C to abort.${C_RESET}\n"
+  TUI_DRAWN=1
 }
 
-# Live animation loop while capture is running
+# 10 FPS live animation loop
 while kill -0 "$CAPTURE_PID" 2>/dev/null; do
   NOW_MS=$(get_uptime_ms)
   ELAPSED_MS=$((NOW_MS - START_MS))
-  [[ "$ELAPSED_MS" -lt 1 ]] && ELAPSED_MS=1
+  (( ELAPSED_MS < 1 )) && ELAPSED_MS=1
 
   PCT=$((ELAPSED_MS * 100 / DUR_MS))
-  [[ "$PCT" -gt 100 ]] && PCT=100
+  (( PCT > 100 )) && PCT=100
   ELAPSED_S=$(awk -v e="$ELAPSED_MS" 'BEGIN {printf "%.1f", e/1000}')
 
-  read -r TOT TOT_BYTES ARP UNI MDNS IP6 OTH < "$STATE_FILE" 2>/dev/null || true
-  TOT="${TOT:-0}"; TOT_BYTES="${TOT_BYTES:-0}"; ARP="${ARP:-0}"; UNI="${UNI:-0}"; MDNS="${MDNS:-0}"; IP6="${IP6:-0}"; OTH="${OTH:-0}"
+  read -r r_tot r_bytes r_arp r_uni r_mdns r_ip6 r_oth r_mark < "$STATE_FILE" 2>/dev/null || true
+  if [[ "${r_mark:-}" == "OK" ]]; then
+    TOT="$r_tot"; TOT_BYTES="$r_bytes"; ARP="$r_arp"; UNI="$r_uni"
+    MDNS="$r_mdns"; IP6="$r_ip6"; OTH="$r_oth"
+  fi
 
   DT_MS=$((NOW_MS - PREV_MS))
-  [[ "$DT_MS" -lt 1 ]] && DT_MS=250
+  (( DT_MS < 50 )) && DT_MS=100
 
   NOW_SOFTIRQ=$(get_net_rx_softirq)
   NOW_DROPS=$(get_rx_drops)
 
   INST_PPS=$(awk -v d="$((TOT - PREV_TOTAL))" -v dt="$DT_MS" 'BEGIN {printf "%.1f", (d * 1000) / dt}')
+  INST_INT=$(awk -v d="$((TOT - PREV_TOTAL))" -v dt="$DT_MS" 'BEGIN {printf "%.0f", (d * 1000) / dt}')
+  (( INST_INT > PEAK_PPS )) && PEAK_PPS="$INST_INT"
+
   AVG_PPS=$(awk -v t="$TOT" -v e="$ELAPSED_MS" 'BEGIN {printf "%.1f", (t * 1000) / e}')
   RX_SIRQ_S=$(awk -v d="$((NOW_SOFTIRQ - PREV_SOFTIRQ))" -v dt="$DT_MS" 'BEGIN {printf "%.0f", (d * 1000) / dt}')
   BW_STR=$(format_bw "$TOT_BYTES" "$(awk -v e="$ELAPSED_MS" 'BEGIN {printf "%.3f", e/1000}')")
   DROP_DELTA=$((NOW_DROPS - START_DROPS))
 
-  SPIN="${SPINNER_CHARS[$SPIN_IDX]}"
-  SPIN_IDX=$(( (SPIN_IDX + 1) % 4 ))
+  push_spark "$INST_INT"
+  SPARK_STR=$(render_spark "$PEAK_PPS")
 
-  draw_tui "$ELAPSED_S" "$PCT" "$SPIN" "$TOT" "$TOT_BYTES" "$ARP" "$UNI" "$MDNS" "$IP6" "$OTH" "$INST_PPS" "$AVG_PPS" "$BW_STR" "$RX_SIRQ_S" "$DROP_DELTA"
+  SPIN="${BRAILLE[$SPIN_IDX]}"
+  SPIN_IDX=$(( (SPIN_IDX + 1) % 10 ))
+
+  if [[ -t 1 ]]; then
+    draw_tui "$ELAPSED_S" "$PCT" "$SPIN" "$INST_PPS" "$AVG_PPS" "$PEAK_PPS" "$BW_STR" "$RX_SIRQ_S" "$DROP_DELTA" "$SPARK_STR"
+  fi
 
   PREV_TOTAL=$TOT
-  PREV_BYTES=$TOT_BYTES
   PREV_MS=$NOW_MS
   PREV_SOFTIRQ=$NOW_SOFTIRQ
 
-  sleep 0.25
+  sleep 0.1
 done
 
 wait "$CAPTURE_PID" 2>/dev/null || true
@@ -478,15 +495,20 @@ CAPTURE_PID=""
 # Final read after END block flush
 END_MS=$(get_uptime_ms)
 ACTUAL_MS=$((END_MS - START_MS))
-[[ "$ACTUAL_MS" -gt "$DUR_MS" ]] && ACTUAL_MS=$DUR_MS
-[[ "$ACTUAL_MS" -lt 1000 ]] && ACTUAL_MS=$DUR_MS
+(( ACTUAL_MS > DUR_MS )) && ACTUAL_MS=$DUR_MS
+(( ACTUAL_MS < 1000 )) && ACTUAL_MS=$DUR_MS
 ACTUAL_S=$(awk -v m="$ACTUAL_MS" 'BEGIN {printf "%.2f", m/1000}')
 
-read -r TOT TOT_BYTES ARP UNI MDNS IP6 OTH < "$STATE_FILE" 2>/dev/null || true
+read -r r_tot r_bytes r_arp r_uni r_mdns r_ip6 r_oth r_mark < "$STATE_FILE" 2>/dev/null || true
+if [[ "${r_mark:-}" == "OK" ]]; then
+  TOT="$r_tot"; TOT_BYTES="$r_bytes"; ARP="$r_arp"; UNI="$r_uni"
+  MDNS="$r_mdns"; IP6="$r_ip6"; OTH="$r_oth"
+fi
 read -r TOP_ARP_IP TOP_ARP_CNT < "$TOP_ARP_FILE" 2>/dev/null || true
-TOT="${TOT:-0}"; TOT_BYTES="${TOT_BYTES:-0}"; ARP="${ARP:-0}"; UNI="${UNI:-0}"; MDNS="${MDNS:-0}"; IP6="${IP6:-0}"; OTH="${OTH:-0}"
 TOP_ARP_IP="${TOP_ARP_IP:-N/A}"; TOP_ARP_CNT="${TOP_ARP_CNT:-0}"
 
+END_SOFTIRQ=$(get_net_rx_softirq)
+AVG_SIRQ_S=$(awk -v d="$((END_SOFTIRQ - START_SOFTIRQ))" -v s="$ACTUAL_S" 'BEGIN {printf "%.0f", d/s}')
 END_DROPS=$(get_rx_drops)
 DROP_DELTA=$((END_DROPS - START_DROPS))
 
@@ -497,9 +519,28 @@ MDNS_PPS=$(awk -v t="$MDNS" -v s="$ACTUAL_S" 'BEGIN {printf "%.1f", t/s}')
 IP6_PPS=$(awk -v t="$IP6" -v s="$ACTUAL_S" 'BEGIN {printf "%.1f", t/s}')
 OTH_PPS=$(awk -v t="$OTH" -v s="$ACTUAL_S" 'BEGIN {printf "%.1f", t/s}')
 
+(( ${AVG_PPS%.*} > PEAK_PPS )) && PEAK_PPS="${AVG_PPS%.*}"
+
 FINAL_BW=$(format_bw "$TOT_BYTES" "$ACTUAL_S")
 FINAL_SIZE=$(format_bytes "$TOT_BYTES")
+SPARK_STR=$(render_spark "$PEAK_PPS")
 
+u_pct=0 a_pct=0 m_pct=0 i_pct=0 o_pct=0
+if (( TOT > 0 )); then
+  u_pct=$((UNI * 100 / TOT))
+  a_pct=$((ARP * 100 / TOT))
+  m_pct=$((MDNS * 100 / TOT))
+  i_pct=$((IP6 * 100 / TOT))
+  o_pct=$((OTH * 100 / TOT))
+fi
+
+u_bar=$(make_bar "$u_pct" 12)
+a_bar=$(make_bar "$a_pct" 12)
+m_bar=$(make_bar "$m_pct" 12)
+i_bar=$(make_bar "$i_pct" 12)
+o_bar=$(make_bar "$o_pct" 12)
+
+# Clear live TUI rows to replace with clean final presentation card
 if [[ "$TUI_DRAWN" -eq 1 && -t 1 ]]; then
   printf "\033[${TUI_LINES}A"
   for ((l=0; l<TUI_LINES; l++)); do
@@ -512,52 +553,55 @@ if [[ -t 1 ]]; then
   printf '\033[?25h'
 fi
 
-# Print clean final report
-echo -e "  ${C_BOLD}FINAL REPORT${C_RESET} (${ACTUAL_S}s on ${IFACE} / ${PRIMARY_IP})"
-echo -e "  Total Foreign Leakage : ${C_BOLD}${TOT}${C_RESET} pkts (${FINAL_SIZE}) | Rate: ${C_BOLD}${AVG_PPS} pps${C_RESET} (${FINAL_BW})"
-echo -e "  NIC RX Drops / Missed : ${C_BOLD}+${DROP_DELTA}${C_RESET}"
-echo -e "${C_CYAN}------------------------------------------------------------------${C_RESET}"
-printf "  • Foreign Unicast (CAM Leakage) : %7d  (%6s pps)\n" "$UNI" "$UNI_PPS"
-printf "  • ARP Broadcast Storm           : %7d  (%6s pps)\n" "$ARP" "$ARP_PPS"
-printf "  • mDNS Multicast (UDP 5353)     : %7d  (%6s pps)\n" "$MDNS" "$MDNS_PPS"
-printf "  • IPv6 / ICMPv6 Noise           : %7d  (%6s pps)\n" "$IP6" "$IP6_PPS"
-printf "  • Other L2 Noise                : %7d  (%6s pps)\n" "$OTH" "$OTH_PPS"
-if [[ "$ARP" -gt 0 && "$TOP_ARP_IP" != "N/A" ]]; then
-  echo -e "  • Top ARP Storm Target IP       : ${C_YELLOW}${TOP_ARP_IP}${C_RESET} (${TOP_ARP_CNT} requests)"
-fi
-echo -e "${C_CYAN}==================================================================${C_RESET}"
+# Final Presentation Card
+printf -v f_sum1 "${C_DIM}Duration  :${C_RESET} ${C_WHITE}%-8s${C_RESET}  ${C_DIM}Volume:${C_RESET} ${C_WHITE}%-10s${C_RESET}  ${C_DIM}Drops:${C_RESET} ${C_WHITE}+%d${C_RESET}" "${ACTUAL_S}s" "$FINAL_SIZE" "$DROP_DELTA"
+printf -v f_sum2 "${C_DIM}Avg Flood :${C_RESET} ${C_WHITE}${C_BOLD}%-10s${C_RESET}  ${C_DIM}Peak :${C_RESET} ${C_WHITE}%-10s${C_RESET}  ${C_DIM}BW:${C_RESET} ${C_CYAN}%s${C_RESET}" "${AVG_PPS} pps" "${PEAK_PPS} pps" "$FINAL_BW"
+printf -v f_sum3 "${C_DIM}Waveform  :${C_RESET} ${C_CYAN}%s${C_RESET}  ${C_DIM}NET_RX:${C_RESET} ${C_WHITE}%s/s${C_RESET}" "$SPARK_STR" "$AVG_SIRQ_S"
 
-# Automated Verdict
+box_row "$f_sum1"
+box_row "$f_sum2"
+box_row "$f_sum3"
+box_sep
+box_row "${C_WHITE}${C_BOLD}TRAFFIC BREAKDOWN${C_RESET}                       ${C_DIM}PKTS      RATE      SHARE${C_RESET}"
+
+printf -v f_u "${C_RED}●${C_RESET} Foreign Unicast (CAM Leak) %8d  %6s/s ${C_RED}%s${C_RESET} %3d%%" "$UNI" "$UNI_PPS" "$u_bar" "$u_pct"
+printf -v f_a "${C_YELLOW}●${C_RESET} ARP Broadcast Storm        %8d  %6s/s ${C_YELLOW}%s${C_RESET} %3d%%" "$ARP" "$ARP_PPS" "$a_bar" "$a_pct"
+printf -v f_m "${C_BLUE}●${C_RESET} mDNS Multicast (UDP 5353)  %8d  %6s/s ${C_BLUE}%s${C_RESET} %3d%%" "$MDNS" "$MDNS_PPS" "$m_bar" "$m_pct"
+printf -v f_i "${C_PURPLE}●${C_RESET} IPv6 / ICMPv6 Noise        %8d  %6s/s ${C_PURPLE}%s${C_RESET} %3d%%" "$IP6" "$IP6_PPS" "$i_bar" "$i_pct"
+printf -v f_o "${C_DIM}●${C_RESET} Other L2 Noise             %8d  %6s/s ${C_DIM}%s${C_RESET} %3d%%" "$OTH" "$OTH_PPS" "$o_bar" "$o_pct"
+
+box_row "$f_u"
+box_row "$f_a"
+box_row "$f_m"
+box_row "$f_i"
+box_row "$f_o"
+
+if (( ARP > 0 )) && [[ "$TOP_ARP_IP" != "N/A" ]]; then
+  printf -v f_top "${C_DIM}Top ARP Target IP:${C_RESET} ${C_YELLOW}%-15s${C_RESET} ${C_DIM}(%d Who-Has requests)${C_RESET}" "$TOP_ARP_IP" "$TOP_ARP_CNT"
+  box_row "$f_top"
+fi
+
+box_sep
+
 UNI_INT=$(awk -v p="$UNI_PPS" 'BEGIN {printf "%.0f", p}')
 ARP_INT=$(awk -v p="$ARP_PPS" 'BEGIN {printf "%.0f", p}')
 
-if [[ "$UNI_INT" -ge 20 ]]; then
-  echo -e "  VERDICT: ${C_RED}${C_BOLD}CRITICAL CAM TABLE OVERFLOW / L2 LEAKAGE${C_RESET}"
-  echo -e "  ${C_RED}Foreign unicast (${UNI_PPS} pps) is flooding your VM port with heavy${C_RESET}"
-  echo -e "  ${C_RED}neighbor frames. This causes virtio queue stalls and video/QUIC lag.${C_RESET}"
-  echo -e "  Action : Escalate to DC for Port Isolation, or migrate off this host."
-elif [[ "$ARP_INT" -ge 300 ]]; then
-  echo -e "  VERDICT: ${C_YELLOW}${C_BOLD}HIGH ARP BROADCAST STORM${C_RESET}"
-  echo -e "  ${C_YELLOW}Noisy L2 bridge (${ARP_PPS} pps ARP). Kernel CPU wastes cycles in arp_process().${C_RESET}"
-  echo -e "  Action : Apply early-drop shield (--protect) and ask DC for ARP suppression."
-elif [[ "$ARP_INT" -ge 30 || "$UNI_INT" -ge 3 ]]; then
-  echo -e "  VERDICT: ${C_YELLOW}${C_BOLD}MODERATE L2 BACKGROUND NOISE${C_RESET}"
-  echo -e "  Noticeable L2 leakage, usually harmless unless it spikes at peak hours."
+if (( UNI_INT >= 20 )); then
+  box_row "${C_RED}${C_BOLD}✖ STATUS: CRITICAL CAM TABLE OVERFLOW / L2 LEAKAGE${C_RESET}"
+  box_row "${C_DIM}Heavy neighbor unicast (${UNI_PPS} pps) is flooding the VM port.${C_RESET}"
+elif (( ARP_INT >= 1500 )); then
+  box_row "${C_RED}${C_BOLD}✖ STATUS: SEVERE ARP BROADCAST STORM${C_RESET}"
+  box_row "${C_DIM}Extreme L2 broadcast flood (${ARP_PPS} pps) on the shared bridge.${C_RESET}"
+elif (( ARP_INT >= 300 )); then
+  box_row "${C_YELLOW}${C_BOLD}▲ STATUS: HIGH ARP BROADCAST STORM${C_RESET}"
+  box_row "${C_DIM}Unisolated L2 bridge (${ARP_PPS} pps ARP Who-Has flood).${C_RESET}"
+elif (( ARP_INT >= 50 || UNI_INT >= 3 )); then
+  box_row "${C_YELLOW}${C_BOLD}▲ STATUS: MODERATE L2 BACKGROUND NOISE${C_RESET}"
+  box_row "${C_DIM}Noticeable L2 leakage (${AVG_PPS} pps), monitor during peak hours.${C_RESET}"
 else
-  echo -e "  VERDICT: ${C_GREEN}${C_BOLD}CLEAN L2 ISOLATION${C_RESET}"
-  echo -e "  Port isolation on the hypervisor bridge looks healthy."
+  box_row "${C_GREEN}${C_BOLD}● STATUS: CLEAN L2 ISOLATION${C_RESET}"
+  box_row "${C_DIM}Hypervisor bridge isolation looks healthy (${AVG_PPS} pps total).${C_RESET}"
 fi
 
-if [[ "$UNI_INT" -ge 20 || "$ARP_INT" -ge 300 ]]; then
-  echo -e "${C_CYAN}------------------------------------------------------------------${C_RESET}"
-  echo -e "  ${C_BOLD}Quick local shield (drops garbage before Linux network stack):${C_RESET}"
-  echo -e "  curl -sSL https://raw.githubusercontent.com/ethynnon/l2-watchdog/main/l2-watchdog.sh | sudo bash -s -- --protect"
-  echo ""
-  echo -e "  ${C_BOLD}Ready-to-paste DC ticket:${C_RESET}"
-  echo -e "  ${C_DIM}Hello! On VM ${PRIMARY_IP} (${IFACE}) we observe continuous L2 leakage on the${C_RESET}"
-  echo -e "  ${C_DIM}shared bridge: ${ARP_PPS} pps foreign ARP broadcasts and ${UNI_PPS} pps foreign unicast${C_RESET}"
-  echo -e "  ${C_DIM}(CAM/FDB leakage, ${FINAL_BW}). Please enable Port Isolation (isolated=1) and${C_RESET}"
-  echo -e "  ${C_DIM}ARP suppression on our hypervisor bridge port.${C_RESET}"
-fi
-echo -e "${C_CYAN}==================================================================${C_RESET}"
+box_bottom
 echo ""
